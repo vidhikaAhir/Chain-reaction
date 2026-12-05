@@ -186,17 +186,34 @@ final class GameState {
 struct ContentView: View {
     @State private var game = GameState(rows: 10, cols: 8)
     @Namespace private var anim
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
-        VStack(spacing: 12) {
-            header
-            gridView
-        }
-        .padding()
-        .safeAreaInset(edge: .bottom) {
-            controls
-                .padding(.horizontal)
-                .padding(.bottom)
+        Group {
+            if verticalSizeClass == .compact {
+                // Short screens (iPhone landscape): side panel so the grid gets the full height
+                HStack(spacing: 16) {
+                    VStack(spacing: 12) {
+                        header
+                        Spacer(minLength: 0)
+                        controls
+                    }
+                    .frame(maxWidth: 260)
+                    gridView
+                }
+                .padding()
+            } else {
+                VStack(spacing: 12) {
+                    header
+                    gridView
+                }
+                .padding()
+                .safeAreaInset(edge: .bottom) {
+                    controls
+                        .padding(.horizontal)
+                        .padding(.bottom)
+                }
+            }
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85, blendDuration: 0.2), value: game.grid)
         .animation(.spring(response: 0.25, dampingFraction: 0.9, blendDuration: 0.1), value: game.currentPlayer)
@@ -259,9 +276,13 @@ struct ContentView: View {
         GeometryReader { proxy in
             let spacing: CGFloat = 6
             let totalSpacingW = spacing * CGFloat(game.cols - 1)
-            let cellSize: CGFloat = floor((proxy.size.width - totalSpacingW) / CGFloat(game.cols))
+            let totalSpacingH = spacing * CGFloat(game.rows - 1)
+            // Fit the grid in both dimensions so it never overflows (e.g. in landscape)
+            let fitWidth = (proxy.size.width - totalSpacingW) / CGFloat(game.cols)
+            let fitHeight = (proxy.size.height - totalSpacingH) / CGFloat(game.rows)
+            let cellSize: CGFloat = max(0, floor(min(fitWidth, fitHeight)))
             let gridWidth: CGFloat = cellSize * CGFloat(game.cols) + totalSpacingW
-            let gridHeight: CGFloat = cellSize * CGFloat(game.rows) + spacing * CGFloat(game.rows - 1)
+            let gridHeight: CGFloat = cellSize * CGFloat(game.rows) + totalSpacingH
 
             ZStack(alignment: .topLeading) {
                 // Static grid
@@ -302,25 +323,26 @@ struct ContentView: View {
         return Button {
             game.placeOrb(at: r, col: c)
         } label: {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(.secondary.opacity(0.4), lineWidth: 1)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(.thinMaterial))
-
-                // Capacity indicator (dots on the border)
-                HStack(spacing: 2) {
-                    ForEach(0..<cap, id: \.self) { _ in
-                        Circle().fill(.secondary.opacity(0.2)).frame(width: 4, height: 4)
+            // The cell's square defines its size; dots and orbs are overlays so they can't stretch it
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(.secondary.opacity(0.4), lineWidth: 1)
+                .background(RoundedRectangle(cornerRadius: 8).fill(.thinMaterial))
+                .frame(width: size, height: size)
+                .overlay(alignment: .top) {
+                    // Capacity indicator (dots on the border)
+                    HStack(spacing: 2) {
+                        ForEach(0..<cap, id: \.self) { _ in
+                            Circle().fill(.secondary.opacity(0.2)).frame(width: 4, height: 4)
+                        }
                     }
+                    .padding(.top, 6)
                 }
-                .frame(maxHeight: .infinity, alignment: .top)
-                .padding(6)
-
-                orbStack(for: cell, size: size)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.85), value: cell.count)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.85), value: cell.owner)
-            }
-            .contentShape(Rectangle())
+                .overlay {
+                    orbStack(for: cell, size: size)
+                        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: cell.count)
+                        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: cell.owner)
+                }
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(game.winner != nil || game.isResolving || (cell.owner != nil && cell.owner != game.currentPlayer))
