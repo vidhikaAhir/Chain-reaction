@@ -15,7 +15,13 @@ enum Player: Int, CaseIterable, Identifiable, Equatable {
     case blue = 1
 
     var id: Int { rawValue }
-    var color: Color { self == .red ? .red : .blue }
+    var color: Color { self == .red ? Color(red: 1.00, green: 0.30, blue: 0.36) : Color(red: 0.25, green: 0.58, blue: 1.00) }
+    /// Lit side of an orb
+    var highlight: Color { self == .red ? Color(red: 1.00, green: 0.80, blue: 0.72) : Color(red: 0.78, green: 0.92, blue: 1.00) }
+    /// Shadowed side of an orb
+    var deep: Color { self == .red ? Color(red: 0.50, green: 0.03, blue: 0.10) : Color(red: 0.03, green: 0.14, blue: 0.50) }
+    /// Secondary celebration color
+    var accent: Color { self == .red ? .orange : .cyan }
     var name: String { self == .red ? "Red" : "Blue" }
     var next: Player { self == .red ? .blue : .red }
 }
@@ -40,24 +46,32 @@ final class GameState {
     var winner: Player? = nil
     var moveCount: Int = 0
 
-    // Animation support
-    struct Traveler: Identifiable, Equatable {
-        let id = UUID()
+    // Animation support (read by the board renderer, which interpolates by time)
+    struct Traveler {
         let from: (Int, Int)
         let to: (Int, Int)
         let owner: Player
-        var progress: Double = 0
-        static func == (lhs: Traveler, rhs: Traveler) -> Bool {
-            lhs.id == rhs.id
-        }
     }
-    var travelers: [Traveler] = []
+    struct Burst {
+        let row: Int
+        let col: Int
+        let owner: Player
+        let start: Date
+    }
+    /// Orbs in flight for the current wave; they left at `waveStart`.
+    private(set) var travelers: [Traveler] = []
+    private(set) var waveStart: Date = .distantPast
+    /// Recent explosions, for the shockwave effect.
+    private(set) var bursts: [Burst] = []
+    /// When each cell last gained an orb (key: row * cols + col), for the "pop" effect.
+    private(set) var lastBump: [Int: Date] = [:]
+    /// Incremented once per explosion wave (drives haptics).
+    private(set) var waveCount = 0
+    let travelDuration: Double = 0.22
 
     /// True while a chain reaction is being played out; no moves are accepted meanwhile.
     private(set) var isResolving = false
     private var resolveTask: Task<Void, Never>? = nil
-
-    private let travelDuration: Double = 0.18
 
     init(rows: Int = 6, cols: Int = 8) {
         self.rows = rows
@@ -73,6 +87,8 @@ final class GameState {
         winner = nil
         moveCount = 0
         travelers.removeAll()
+        bursts.removeAll()
+        lastBump.removeAll()
         isResolving = false
     }
 
@@ -96,6 +112,7 @@ final class GameState {
 
         grid[row][col].owner = currentPlayer
         grid[row][col].count += 1
+        lastBump[row * cols + col] = .now
         moveCount += 1
 
         isResolving = true
@@ -127,27 +144,31 @@ final class GameState {
             if exploding.isEmpty { break }
 
             // Explode: remove exactly `capacity` orbs (keeping any surplus) and send one to each neighbor.
+            let now = Date.now
+            bursts.removeAll { now.timeIntervalSince($0.start) > 1 }
             var wave: [Traveler] = []
             for (r, c) in exploding {
                 guard let owner = grid[r][c].owner else { continue }
                 grid[r][c].count -= capacity(r: r, c: c)
                 if grid[r][c].count == 0 { grid[r][c].owner = nil }
+                bursts.append(Burst(row: r, col: c, owner: owner, start: now))
                 for (nr, nc) in neighbors(of: r, c) {
                     wave.append(Traveler(from: (r, c), to: (nr, nc), owner: owner))
                 }
             }
 
             travelers = wave
-            withAnimation(.easeInOut(duration: travelDuration)) {
-                for i in travelers.indices { travelers[i].progress = 1 }
-            }
+            waveStart = now
+            waveCount += 1
             try? await Task.sleep(for: .seconds(travelDuration))
             // reset() cancels us; it already owns the state, so leave it untouched.
             guard !Task.isCancelled else { return }
 
+            let landed = Date.now
             for t in travelers {
                 grid[t.to.0][t.to.1].owner = t.owner
                 grid[t.to.0][t.to.1].count += 1
+                lastBump[t.to.0 * cols + t.to.1] = landed
             }
             travelers.removeAll()
         }
@@ -185,7 +206,6 @@ final class GameState {
 // MARK: - View
 struct ContentView: View {
     @State private var game = GameState(rows: 10, cols: 8)
-    @Namespace private var anim
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
@@ -215,12 +235,16 @@ struct ContentView: View {
                 }
             }
         }
-        .animation(.spring(response: 0.35, dampingFraction: 0.85, blendDuration: 0.2), value: game.grid)
-        .animation(.spring(response: 0.25, dampingFraction: 0.9, blendDuration: 0.1), value: game.currentPlayer)
+        .background { background.ignoresSafeArea() }
+        .preferredColorScheme(.dark)
+        .animation(.easeInOut(duration: 0.3), value: game.grid)
+        .animation(.easeInOut(duration: 0.45), value: game.currentPlayer)
         .animation(.easeInOut(duration: 0.25), value: game.winner)
+        .sensoryFeedback(.impact(weight: .light), trigger: game.moveCount)
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.6), trigger: game.waveCount)
         .overlay {
             if let w = game.winner {
-                CelebrationOverlay(color: w.color, message: "\(w.name) wins!")
+                CelebrationOverlay(color: w.color, accent: w.accent, message: "\(w.name) wins!")
                     .transition(.opacity.combined(with: .scale))
                     .onTapGesture {
                         withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
@@ -231,61 +255,62 @@ struct ContentView: View {
         }
     }
 
+    /// Color of whoever the screen is about right now: the winner, else the player to move.
+    private var accent: Color { (game.winner ?? game.currentPlayer).color }
+
+    private var background: some View {
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.04, green: 0.05, blue: 0.10),
+                                    Color(red: 0.08, green: 0.09, blue: 0.16)],
+                           startPoint: .top, endPoint: .bottom)
+            RadialGradient(colors: [accent.opacity(0.30), .clear],
+                           center: .top, startRadius: 0, endRadius: 520)
+            RadialGradient(colors: [accent.opacity(0.12), .clear],
+                           center: .bottom, startRadius: 0, endRadius: 420)
+        }
+    }
+
     private var header: some View {
         VStack(spacing: 12) {
             Text("Chain Reaction")
-                .font(.system(size: 32, weight: .heavy))
-                .foregroundStyle(.primary)
-                .shadow(color: .black.opacity(0.08), radius: 4, x: 0, y: 2)
+                .font(.system(size: 32, weight: .black, design: .rounded))
+                .foregroundStyle(LinearGradient(colors: [.white, .white.opacity(0.65)],
+                                                startPoint: .top, endPoint: .bottom))
+                .shadow(color: accent.opacity(0.5), radius: 14)
 
-            if let winner = game.winner {
-                Text("Winner: \(winner.name)")
-                    .font(.title2.weight(.bold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(
-                        Capsule().strokeBorder(winner.color.opacity(0.6), lineWidth: 1)
-                    )
-                    .foregroundStyle(winner.color)
-                    .shadow(color: winner.color.opacity(0.25), radius: 8, x: 0, y: 3)
-                    .transition(.scale.combined(with: .opacity))
-            } else {
-                HStack(spacing: 10) {
-                    Circle()
-                        .fill(game.currentPlayer.color)
-                        .frame(width: 10, height: 10)
-                    Text("\(game.currentPlayer.name)'s turn")
-                        .font(.headline.weight(.semibold))
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(game.currentPlayer.color.opacity(0.5), lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.12), radius: 8, x: 0, y: 3)
-                .animation(.spring(response: 0.3, dampingFraction: 0.9), value: game.currentPlayer)
-                .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity),
-                                        removal: .scale.combined(with: .opacity)))
+            let player = game.winner ?? game.currentPlayer
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(player.color)
+                    .frame(width: 10, height: 10)
+                    .shadow(color: player.color, radius: 6)
+                Text(game.winner != nil ? "Winner: \(player.name)" : "\(player.name)'s turn")
+                    .font(.headline.weight(.semibold))
+                    .contentTransition(.interpolate)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Capsule().fill(player.color.opacity(0.16)))
+            .overlay(Capsule().strokeBorder(player.color.opacity(0.65), lineWidth: 1))
+            .shadow(color: player.color.opacity(0.4), radius: 12)
         }
     }
 
     private var gridView: some View {
         GeometryReader { proxy in
-            let spacing: CGFloat = 6
+            let spacing: CGFloat = 5
+            let inset: CGFloat = 10 // board padding around the cells
             let totalSpacingW = spacing * CGFloat(game.cols - 1)
             let totalSpacingH = spacing * CGFloat(game.rows - 1)
             // Fit the grid in both dimensions so it never overflows (e.g. in landscape)
-            let fitWidth = (proxy.size.width - totalSpacingW) / CGFloat(game.cols)
-            let fitHeight = (proxy.size.height - totalSpacingH) / CGFloat(game.rows)
+            let fitWidth = (proxy.size.width - 2 * inset - totalSpacingW) / CGFloat(game.cols)
+            let fitHeight = (proxy.size.height - 2 * inset - totalSpacingH) / CGFloat(game.rows)
             let cellSize: CGFloat = max(0, floor(min(fitWidth, fitHeight)))
             let gridWidth: CGFloat = cellSize * CGFloat(game.cols) + totalSpacingW
             let gridHeight: CGFloat = cellSize * CGFloat(game.rows) + totalSpacingH
 
             ZStack(alignment: .topLeading) {
-                // Static grid
+                // Tappable tiles
                 VStack(spacing: spacing) {
                     ForEach(0..<game.rows, id: \.self) { r in
                         HStack(spacing: spacing) {
@@ -295,24 +320,23 @@ struct ContentView: View {
                         }
                     }
                 }
-                .frame(width: gridWidth, height: gridHeight, alignment: .center)
 
-                // Travelers overlay (compute positions inline to help inference)
-                ForEach(game.travelers) { t in
-                    Circle()
-                        .fill(t.owner.color.gradient)
-                        .frame(width: cellSize * 0.28, height: cellSize * 0.28)
-                        .position(
-                            x: (CGFloat(t.from.1) * (cellSize + spacing)
-                                + (CGFloat(t.to.1) - CGFloat(t.from.1)) * (cellSize + spacing) * CGFloat(t.progress))
-                                + cellSize * 0.5,
-                            y: (CGFloat(t.from.0) * (cellSize + spacing)
-                                + (CGFloat(t.to.0) - CGFloat(t.from.0)) * (cellSize + spacing) * CGFloat(t.progress))
-                                + cellSize * 0.5
-                        )
-                }
+                // Orbs, flying orbs and explosions, drawn every frame
+                OrbLayer(game: game, cellSize: cellSize, spacing: spacing)
+                    .frame(width: gridWidth, height: gridHeight)
+                    .allowsHitTesting(false)
             }
             .frame(width: gridWidth, height: gridHeight, alignment: .topLeading)
+            .padding(inset)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(.white.opacity(0.035))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(accent.opacity(0.35), lineWidth: 1)
+                    )
+                    .shadow(color: accent.opacity(0.25), radius: 24)
+            )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -320,69 +344,34 @@ struct ContentView: View {
     private func cellView(_ r: Int, _ c: Int, _ size: CGFloat) -> some View {
         let cell = game.grid[r][c]
         let cap = max(1, game.capacity(r: r, c: c))
+        let tint = cell.owner?.color
+        let shape = RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
         return Button {
             game.placeOrb(at: r, col: c)
         } label: {
-            // The cell's square defines its size; dots and orbs are overlays so they can't stretch it
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(.secondary.opacity(0.4), lineWidth: 1)
-                .background(RoundedRectangle(cornerRadius: 8).fill(.thinMaterial))
+            shape
+                .fill(tint?.opacity(0.14) ?? Color.white.opacity(0.05))
+                .overlay(shape.strokeBorder((tint ?? .white).opacity(tint == nil ? 0.10 : 0.40), lineWidth: 1))
                 .frame(width: size, height: size)
                 .overlay(alignment: .top) {
-                    // Capacity indicator (dots on the border)
+                    // Capacity indicator
                     HStack(spacing: 2) {
                         ForEach(0..<cap, id: \.self) { _ in
-                            Circle().fill(.secondary.opacity(0.2)).frame(width: 4, height: 4)
+                            Circle().fill(.white.opacity(0.16)).frame(width: 3, height: 3)
                         }
                     }
-                    .padding(.top, 6)
-                }
-                .overlay {
-                    orbStack(for: cell, size: size)
-                        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: cell.count)
-                        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: cell.owner)
+                    .padding(.top, size * 0.1)
                 }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressScaleStyle())
         .disabled(game.winner != nil || game.isResolving || (cell.owner != nil && cell.owner != game.currentPlayer))
         .accessibilityLabel("Row \(r + 1) Column \(c + 1), \(cell.count) orbs")
     }
 
-    @ViewBuilder
-    private func orbStack(for cell: Cell, size: CGFloat) -> some View {
-        let color = cell.owner?.color ?? .clear
-        switch cell.count {
-        case 0:
-            EmptyView()
-        case 1:
-            Circle()
-                .fill(color.gradient)
-                .frame(width: size * 0.35, height: size * 0.35)
-        case 2:
-            HStack(spacing: size * 0.05) {
-                Circle().fill(color.gradient)
-                Circle().fill(color.gradient)
-            }
-            .frame(width: size * 0.7, height: size * 0.35)
-            .clipShape(RoundedRectangle(cornerRadius: size * 0.08))
-        default:
-            // 3 or more: triangular cluster
-            ZStack {
-                Circle().fill(color.gradient)
-                    .offset(x: -size * 0.12, y: size * 0.08)
-                Circle().fill(color.gradient)
-                    .offset(x: size * 0.12, y: size * 0.08)
-                Circle().fill(color.gradient)
-                    .offset(x: 0, y: -size * 0.08)
-            }
-            .frame(width: size * 0.7, height: size * 0.7)
-        }
-    }
-
     private var controls: some View {
         HStack {
-            Button(role: .destructive) { game.reset() } label: {
+            Button(role: .destructive) { withAnimation { game.reset() } } label: {
                 Label("Reset", systemImage: "arrow.counterclockwise")
             }
             .keyboardShortcut("r")
@@ -393,27 +382,162 @@ struct ContentView: View {
                 Label("New Game", systemImage: "gamecontroller")
             }
         }
+        .buttonStyle(.bordered)
+        .controlSize(.large)
         .padding(.top, 8)
+    }
+}
+
+// MARK: - Board rendering
+/// Draws every orb, orb in flight and explosion on one Canvas, animated by time.
+private struct OrbLayer: View {
+    let game: GameState
+    let cellSize: CGFloat
+    let spacing: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var orbRadius: CGFloat { cellSize * 0.15 }
+
+    var body: some View {
+        TimelineView(.animation) { timeline in
+            Canvas { ctx, _ in
+                let now = timeline.date
+                drawBursts(ctx, now)
+                drawOrbs(ctx, now)
+                drawTravelers(ctx, now)
+            }
+        }
+    }
+
+    private func center(_ r: Int, _ c: Int) -> CGPoint {
+        CGPoint(x: CGFloat(c) * (cellSize + spacing) + cellSize / 2,
+                y: CGFloat(r) * (cellSize + spacing) + cellSize / 2)
+    }
+
+    // Resting orbs: clusters slowly orbit; cells one orb from exploding spin faster and shake.
+    private func drawOrbs(_ ctx: GraphicsContext, _ now: Date) {
+        let t = now.timeIntervalSinceReferenceDate
+        for r in 0..<game.rows {
+            for c in 0..<game.cols {
+                let cell = game.grid[r][c]
+                guard let owner = cell.owner, cell.count > 0 else { continue }
+                let critical = cell.count >= game.capacity(r: r, c: c) - 1
+                let seed = Double(r * 31 + c * 17)
+                var p = center(r, c)
+                var angle = seed
+                if !reduceMotion {
+                    angle += t * (critical ? 2.8 : 0.7)
+                    if critical {
+                        p.x += sin(t * 47 + seed) * cellSize * 0.025
+                        p.y += cos(t * 53 + seed) * cellSize * 0.025
+                    }
+                }
+                let scale = popScale(since: game.lastBump[r * game.cols + c], now)
+                let n = min(cell.count, 4)
+                let spread = n == 1 ? 0 : orbRadius * (n == 2 ? 0.95 : 1.15)
+                for i in 0..<n {
+                    let a = angle + Double(i) * 2 * .pi / Double(n)
+                    let q = CGPoint(x: p.x + cos(a) * spread * scale, y: p.y + sin(a) * spread * scale)
+                    drawSphere(ctx, at: q, radius: orbRadius * scale, owner: owner)
+                }
+            }
+        }
+    }
+
+    // Orbs flying to neighbors, with a glow and a short trail.
+    private func drawTravelers(_ ctx: GraphicsContext, _ now: Date) {
+        guard !game.travelers.isEmpty else { return }
+        let raw = min(max(now.timeIntervalSince(game.waveStart) / game.travelDuration, 0), 1)
+        let progress = raw < 0.5 ? 2 * raw * raw : 1 - pow(-2 * raw + 2, 2) / 2 // ease in-out
+
+        func position(_ t: GameState.Traveler, _ k: Double) -> CGPoint {
+            let a = center(t.from.0, t.from.1), b = center(t.to.0, t.to.1)
+            return CGPoint(x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k)
+        }
+
+        ctx.drawLayer { glow in
+            glow.addFilter(.blur(radius: cellSize * 0.18))
+            for t in game.travelers {
+                let p = position(t, progress)
+                let r = orbRadius * 1.7
+                glow.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)),
+                          with: .color(t.owner.color.opacity(0.75)))
+            }
+        }
+        for t in game.travelers {
+            for k in 1...3 {
+                let behind = max(0, progress - Double(k) * 0.08)
+                drawSphere(ctx, at: position(t, behind), radius: orbRadius * (1 - 0.18 * CGFloat(k)),
+                           owner: t.owner, opacity: 0.4 - 0.1 * Double(k))
+            }
+            drawSphere(ctx, at: position(t, progress), radius: orbRadius * 0.95, owner: t.owner)
+        }
+    }
+
+    // Exploding cells: a bright flash and an expanding shockwave ring.
+    private func drawBursts(_ ctx: GraphicsContext, _ now: Date) {
+        let life = 0.45
+        for b in game.bursts {
+            let age = now.timeIntervalSince(b.start)
+            guard age >= 0, age < life else { continue }
+            let k = age / life
+            let p = center(b.row, b.col)
+
+            let flashR = cellSize * 0.55
+            ctx.fill(Path(ellipseIn: CGRect(x: p.x - flashR, y: p.y - flashR, width: 2 * flashR, height: 2 * flashR)),
+                     with: .radialGradient(Gradient(colors: [b.owner.highlight.opacity(0.8 * pow(1 - k, 2)), .clear]),
+                                           center: p, startRadius: 0, endRadius: flashR))
+
+            let ringR = cellSize * (0.2 + 0.8 * k)
+            ctx.stroke(Path(ellipseIn: CGRect(x: p.x - ringR, y: p.y - ringR, width: 2 * ringR, height: 2 * ringR)),
+                       with: .color(b.owner.color.opacity(0.9 * (1 - k))),
+                       lineWidth: 0.5 + 3 * (1 - k))
+        }
+    }
+
+    /// Springy scale for an orb that just arrived: grows from 0.4 and settles at 1.
+    private func popScale(since bump: Date?, _ now: Date) -> CGFloat {
+        guard let bump, !reduceMotion else { return 1 }
+        let a = now.timeIntervalSince(bump)
+        guard a >= 0, a < 0.5 else { return 1 }
+        return 1 - 0.6 * exp(-a * 9) * cos(a * 22)
+    }
+
+    /// A shaded sphere: contact shadow, lit-from-top-left gradient and a specular highlight.
+    private func drawSphere(_ ctx: GraphicsContext, at p: CGPoint, radius r: CGFloat, owner: Player, opacity: Double = 1) {
+        guard r > 0, opacity > 0 else { return }
+        var ctx = ctx
+        ctx.opacity = opacity
+        let rect = CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)
+        ctx.fill(Path(ellipseIn: rect.offsetBy(dx: 0, dy: r * 0.28).insetBy(dx: r * 0.12, dy: r * 0.12)),
+                 with: .color(.black.opacity(0.35)))
+        ctx.fill(Path(ellipseIn: rect),
+                 with: .radialGradient(Gradient(colors: [owner.highlight, owner.color, owner.deep]),
+                                       center: CGPoint(x: p.x - r * 0.35, y: p.y - r * 0.4),
+                                       startRadius: 0, endRadius: r * 1.7))
+        ctx.fill(Path(ellipseIn: CGRect(x: p.x - r * 0.55, y: p.y - r * 0.62, width: r * 0.42, height: r * 0.3)),
+                 with: .color(.white.opacity(0.7)))
     }
 }
 
 private struct PressScaleStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
+            .scaleEffect(configuration.isPressed ? 0.9 : 1.0)
             .animation(.spring(response: 0.25, dampingFraction: 0.9), value: configuration.isPressed)
     }
 }
 
 private struct CelebrationOverlay: View {
     let color: Color
+    let accent: Color
     let message: String
     @State private var lifetime: Double = 0 // seconds
 
     var body: some View {
         ZStack {
             // Confetti field
-            ConfettiField(color: color)
+            ConfettiField(color: color, accent: accent)
                 .ignoresSafeArea()
                 .transition(.opacity)
 
@@ -450,6 +574,7 @@ private struct CelebrationOverlay: View {
 
 private struct ConfettiField: View {
     let color: Color
+    let accent: Color
     @State private var seed: UInt64 = .random(in: .min ... .max)
 
     var body: some View {
@@ -479,14 +604,13 @@ private struct ConfettiField: View {
                     transform = transform.translatedBy(x: x + drift, y: y)
                     transform = transform.rotated(by: angle.radians)
 
-                    var path = Path(roundedRect: CGRect(x: -w/2, y: -h/2, width: w, height: h), cornerRadius: 2)
+                    let path = Path(roundedRect: CGRect(x: -w/2, y: -h/2, width: w, height: h), cornerRadius: 2)
                     ctx.fill(path.applying(transform), with: .color(color.opacity(0.9)))
 
                     // Secondary color sprinkle
-                    let altColor = color == .red ? Color.orange : Color.cyan
                     if i.isMultiple(of: 3) {
                         let r2 = Path(ellipseIn: CGRect(x: -w/3, y: -w/3, width: w/1.5, height: w/1.5)).applying(transform)
-                        ctx.fill(r2, with: .color(altColor.opacity(0.85)))
+                        ctx.fill(r2, with: .color(accent.opacity(0.85)))
                     }
                 }
             }
