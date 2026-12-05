@@ -52,9 +52,12 @@ final class GameState {
         }
     }
     var travelers: [Traveler] = []
-    private var waveQueue: [[(Int, Int, Player)]] = []
-    private var isResolving = false
-    private var lastPlaced: (row: Int, col: Int)? = nil
+
+    /// True while a chain reaction is being played out; no moves are accepted meanwhile.
+    private(set) var isResolving = false
+    private var resolveTask: Task<Void, Never>? = nil
+
+    private let travelDuration: Double = 0.18
 
     init(rows: Int = 6, cols: Int = 8) {
         self.rows = rows
@@ -63,14 +66,14 @@ final class GameState {
     }
 
     func reset() {
+        resolveTask?.cancel()
+        resolveTask = nil
         grid = Array(repeating: Array(repeating: Cell(), count: cols), count: rows)
         currentPlayer = .red
         winner = nil
         moveCount = 0
         travelers.removeAll()
-        waveQueue.removeAll()
         isResolving = false
-        lastPlaced = nil
     }
 
     // Capacity of a cell based on its neighbors (orthogonal only)
@@ -85,33 +88,18 @@ final class GameState {
 
     // Attempt to place an orb for current player
     func placeOrb(at row: Int, col: Int) {
-        guard winner == nil else { return }
+        guard winner == nil, !isResolving else { return }
         guard row >= 0 && row < rows && col >= 0 && col < cols else { return }
 
-        let cell = grid[row][col]
         // You can place if empty or already owned
-        if let owner = cell.owner, owner != currentPlayer { return }
+        if let owner = grid[row][col].owner, owner != currentPlayer { return }
 
-        // Apply move
-        addOrb(owner: currentPlayer, r: row, c: col)
+        grid[row][col].owner = currentPlayer
+        grid[row][col].count += 1
         moveCount += 1
-        lastPlaced = (row, col)
 
-        // Build waves and play them
-        buildWaves(from: row, col: col, owner: currentPlayer)
-        playNextWave()
-
-        // After resolution, winner will be checked at the end of waves
-    }
-
-    private func addOrb(owner: Player, r: Int, c: Int) {
-        grid[r][c].owner = owner
-        grid[r][c].count += 1
-    }
-
-    private func popCell(r: Int, c: Int) {
-        grid[r][c].count = 0
-        grid[r][c].owner = nil
+        isResolving = true
+        resolveTask = Task { await resolveChain() }
     }
 
     private func neighbors(of r: Int, _ c: Int) -> [(Int, Int)] {
@@ -123,126 +111,74 @@ final class GameState {
         return result
     }
 
-    // Build explosion waves by simulating additions per wave so neighbors can reach capacity later
-    private func buildWaves(from r: Int, col c: Int, owner: Player) {
-        waveQueue.removeAll()
-        travelers.removeAll()
-        isResolving = true
+    /// Plays the chain reaction out on the live grid, one wave at a time.
+    /// Each wave explodes every cell at or above capacity; a cell may explode
+    /// any number of times. Stops early once a player has been eliminated.
+    private func resolveChain() async {
+        while true {
+            if checkWinner() { break }
 
-        // Work on a shadow copy to simulate counts per wave
-        var shadow = grid
-        var frontier: [(Int, Int, Player)] = [(r, c, owner)]
-        var visited = Set<String>()
-        func key(_ r: Int, _ c: Int) -> String { "\(r)-\(c)" }
-
-        while !frontier.isEmpty {
-            // Determine which cells in this frontier will explode now
-            var exploding: [(Int, Int, Player)] = []
-            for (cr, cc, own) in frontier {
-                if shadow[cr][cc].count >= capacity(r: cr, c: cc) {
-                    exploding.append((cr, cc, own))
+            var exploding: [(Int, Int)] = []
+            for r in 0..<rows {
+                for c in 0..<cols where grid[r][c].count >= capacity(r: r, c: c) {
+                    exploding.append((r, c))
                 }
             }
             if exploding.isEmpty { break }
-            waveQueue.append(exploding)
 
-            // Apply explosions to shadow and build next frontier
-            var nextFrontier: [(Int, Int, Player)] = []
-            for (cr, cc, own) in exploding {
-                // Pop in shadow
-                shadow[cr][cc].count = 0
-                shadow[cr][cc].owner = nil
-                // Distribute exactly one to each neighbor
-                for (nr, nc) in neighbors(of: cr, cc) {
-                    shadow[nr][nc].owner = own
-                    shadow[nr][nc].count += 1
-                    // If neighbor reaches or exceeds capacity, consider it for a future explosion
-                    if shadow[nr][nc].count >= capacity(r: nr, c: nc) {
-                        let k = key(nr, nc)
-                        if !visited.contains(k) {
-                            nextFrontier.append((nr, nc, own))
-                            visited.insert(k)
-                        }
-                    }
+            // Explode: remove exactly `capacity` orbs (keeping any surplus) and send one to each neighbor.
+            var wave: [Traveler] = []
+            for (r, c) in exploding {
+                guard let owner = grid[r][c].owner else { continue }
+                grid[r][c].count -= capacity(r: r, c: c)
+                if grid[r][c].count == 0 { grid[r][c].owner = nil }
+                for (nr, nc) in neighbors(of: r, c) {
+                    wave.append(Traveler(from: (r, c), to: (nr, nc), owner: owner))
                 }
             }
-            frontier = nextFrontier
+
+            travelers = wave
+            withAnimation(.easeInOut(duration: travelDuration)) {
+                for i in travelers.indices { travelers[i].progress = 1 }
+            }
+            try? await Task.sleep(for: .seconds(travelDuration))
+            // reset() cancels us; it already owns the state, so leave it untouched.
+            guard !Task.isCancelled else { return }
+
+            for t in travelers {
+                grid[t.to.0][t.to.1].owner = t.owner
+                grid[t.to.0][t.to.1].count += 1
+            }
+            travelers.removeAll()
+        }
+
+        isResolving = false
+        resolveTask = nil
+        if winner == nil {
+            currentPlayer = currentPlayer.next
         }
     }
 
-    // Play waves sequentially with traveling orb animations
-    private func playNextWave() {
-        guard !waveQueue.isEmpty else {
-            isResolving = false
-            checkWinner()
-            if winner == nil {
-                currentPlayer = currentPlayer.next
-            }
-            return
-        }
-        let wave = waveQueue.removeFirst()
+    /// Sets `winner` if one player owns every orb on the board. Returns true when the game is over.
+    private func checkWinner() -> Bool {
+        // Avoid declaring a winner before both players have had a turn
+        guard moveCount >= 2 else { return false }
 
-        // Spawn travelers for this wave
-        travelers.removeAll()
-        for (r, c, own) in wave {
-            let neigh = neighbors(of: r, c)
-            // Pop the cell now (visual pop occurs via travelers leaving)
-            popCell(r: r, c: c)
-            for (nr, nc) in neigh {
-                travelers.append(Traveler(from: (r, c), to: (nr, nc), owner: own, progress: 0))
-            }
-        }
-
-        // Animate travelers smoothly
-        let travelDuration: Double = 0.18
-        // Reset progress to 0
-        
-        for i in travelers.indices { travelers[i].progress = 0 }
-        withAnimation(.easeInOut(duration: travelDuration)) {
-            for i in travelers.indices { travelers[i].progress = 1 }
-        }
-        // Apply arrivals slightly after animation ends
-        DispatchQueue.main.asyncAfter(deadline: .now() + travelDuration) {
-            for t in self.travelers {
-                self.grid[t.to.0][t.to.1].owner = t.owner
-                self.grid[t.to.0][t.to.1].count += 1
-            }
-            self.travelers.removeAll()
-            // Continue to next wave immediately for continuous feel
-            self.playNextWave()
-        }
-    }
-
-    // Legacy immediate explosion (unused now)
-    private func explodeCell(r: Int, c: Int, owner: Player) {
-        popCell(r: r, c: c)
-        for (nr, nc) in neighbors(of: r, c) {
-            grid[nr][nc].owner = owner
-            grid[nr][nc].count += 1
-        }
-    }
-
-    private func checkWinner() {
-        // Win condition: one player has no cells
         var redHas = false
         var blueHas = false
-
-        for r in 0..<rows {
-            for c in 0..<cols {
-                if let owner = grid[r][c].owner {
-                    if owner == .red { redHas = true } else { blueHas = true }
-                }
+        for row in grid {
+            for cell in row {
+                if cell.owner == .red { redHas = true }
+                if cell.owner == .blue { blueHas = true }
             }
         }
-
-        // Avoid declaring a winner before both players have had a turn
-        if moveCount < 2 { return }
 
         if redHas && !blueHas {
             winner = .red
         } else if blueHas && !redHas {
             winner = .blue
         }
+        return winner != nil
     }
 }
 
@@ -387,7 +323,7 @@ struct ContentView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(game.winner != nil || (cell.owner != nil && cell.owner != game.currentPlayer))
+        .disabled(game.winner != nil || game.isResolving || (cell.owner != nil && cell.owner != game.currentPlayer))
         .accessibilityLabel("Row \(r + 1) Column \(c + 1), \(cell.count) orbs")
     }
 
